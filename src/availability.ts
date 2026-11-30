@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
 import { runQuery } from './dbconn.ts';
-import { requireAuth, type AuthUser } from './auth.ts';
+import { requireAuth, requireManager, type AuthUser } from './auth.ts';
 import { logAudit } from './audit.ts';
 
 /** One availability rule as the frontend sees it. Dates/times are plain strings to avoid timezone shifts. */
@@ -67,6 +67,36 @@ availabilityRouter.get('/me', async (req: Request, res: Response) => {
         res.json(rows.map(toEntry));
     } catch (error) {
         console.error('Load availability failed:', error);
+        res.status(500).json({ error: 'Server error' });
+    }
+});
+
+/**
+ * GET /api/availability?week=YYYY-MM-DD  (MANAGER ONLY, for building the roster)
+ * Everyone's weekly patterns plus their one-off dates in the 7 days from `week`.
+ * Each entry also has staff_id.
+ */
+availabilityRouter.get('/', requireManager, async (req: Request, res: Response) => {
+    const week = req.query.week;
+    if (typeof week !== 'string' || !DATE_PATTERN.test(week) || !isRealDate(week)) {
+        return res.status(400).json({ error: 'week must be a date like 2026-12-07' });
+    }
+
+    try {
+        const rows = await runQuery<RowDataPacket[]>(
+            `SELECT staff_id, availability_id, day_of_week,
+                    DATE_FORMAT(specific_date, '%Y-%m-%d') AS specific_date,
+                    TIME_FORMAT(start_time, '%H:%i') AS start_time,
+                    TIME_FORMAT(end_time, '%H:%i') AS end_time,
+                    is_available, note
+             FROM availability
+             WHERE specific_date IS NULL OR specific_date BETWEEN ? AND DATE_ADD(?, INTERVAL 6 DAY)
+             ORDER BY staff_id, specific_date IS NOT NULL, day_of_week, specific_date, start_time`,
+            [week, week]
+        );
+        res.json(rows.map(row => ({ staff_id: row.staff_id, ...toEntry(row) })));
+    } catch (error) {
+        console.error('Load week availability failed:', error);
         res.status(500).json({ error: 'Server error' });
     }
 });

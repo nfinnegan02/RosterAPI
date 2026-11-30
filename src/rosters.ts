@@ -166,7 +166,7 @@ async function checkShiftRules(roster: Roster, shift: ShiftInput, ignoreShiftId:
     if (shift.staff_id === null) return null;
 
     const people = await runQuery<RowDataPacket[]>(
-        `SELECT s.first_name, s.is_active, sr.role
+        `SELECT s.first_name, s.is_active, s.min_rest_hours, s.max_weekly_hours, sr.role
          FROM staff s
          LEFT JOIN staff_roles sr ON sr.staff_id = s.staff_id AND sr.role = ?
          WHERE s.staff_id = ?`,
@@ -185,7 +185,66 @@ async function checkShiftRules(roster: Roster, shift: ShiftInput, ignoreShiftId:
     );
     if (clashes.length > 0) return `${person.first_name} already has a shift that overlaps this one`;
 
+    // Minimum rest between the end of one shift and the start of the next (either side of this one)
+    const rest = Number(person.min_rest_hours);
+    if (rest > 0) {
+        const tooClose = await runQuery<RowDataPacket[]>(
+            `SELECT DATE_FORMAT(start_at, '%Y-%m-%dT%H:%i') AS start_at, DATE_FORMAT(end_at, '%Y-%m-%dT%H:%i') AS end_at
+             FROM shifts
+             WHERE staff_id = ? AND shift_id <> ?
+               AND start_at < DATE_ADD(?, INTERVAL ? HOUR)
+               AND end_at > DATE_SUB(?, INTERVAL ? HOUR)
+             ORDER BY start_at
+             LIMIT 1`,
+            [shift.staff_id, ignoreShiftId ?? 0, shift.end_at, rest, shift.start_at, rest]
+        );
+        if (tooClose.length > 0) {
+            const other = tooClose[0];
+            return `${person.first_name} needs ${rest} hours' rest between shifts, ` +
+                `but also works ${describeShift(other.start_at, other.end_at)}`;
+        }
+    }
+
+    // Maximum hours in this roster week, if the manager has set one for this person
+    if (person.max_weekly_hours !== null) {
+        const limit = Number(person.max_weekly_hours);
+        const [row] = await runQuery<RowDataPacket[]>(
+            `SELECT COALESCE(SUM(TIMESTAMPDIFF(MINUTE, start_at, end_at)), 0) AS minutes
+             FROM shifts
+             WHERE staff_id = ? AND roster_id = ? AND shift_id <> ?`,
+            [shift.staff_id, roster.roster_id, ignoreShiftId ?? 0]
+        );
+        const total = Number(row.minutes) / 60 + hoursBetween(shift.start_at, shift.end_at);
+        if (total > limit) {
+            return `This would give ${person.first_name} ${formatHours(total)} hours this week ` +
+                `(their limit is ${limit})`;
+        }
+    }
+
     return null;
+}
+
+/** 9.5 -> '9.5', 40 -> '40' */
+function formatHours(hours: number): string {
+    return String(Math.round(hours * 10) / 10);
+}
+
+/** '2026-12-02' -> 'Wed 2 Dec' (read as UTC so the server's time zone can't change the day) */
+function describeDay(day: string): string {
+    return new Date(`${day}T00:00:00Z`).toLocaleDateString('en-IE', {
+        weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC',
+    }).replace(',', '');   // 'Wed, 2 Dec' -> 'Wed 2 Dec'
+}
+
+/**
+ * ('2026-12-02T09:00', '2026-12-02T17:00') -> 'Wed 2 Dec, 09:00–17:00'
+ * ('2026-12-02T18:00', '2026-12-03T01:00') -> 'Wed 2 Dec, 18:00–01:00 (finishing Thu 3 Dec)'
+ */
+function describeShift(start: string, end: string): string {
+    const startDay = start.slice(0, 10);
+    const endDay = end.slice(0, 10);
+    const times = `${describeDay(startDay)}, ${start.slice(11)}–${end.slice(11)}`;
+    return endDay === startDay ? times : `${times} (finishing ${describeDay(endDay)})`;
 }
 
 // ---------- /api/rosters (managers only) ----------

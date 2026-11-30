@@ -19,6 +19,8 @@ type StaffSummary = {
     must_change_password: boolean;
     roles: Role[];
     primary_role: Role | null;
+    min_rest_hours: number;          // hours off needed between shifts
+    max_weekly_hours: number | null; // null = no limit
 };
 
 /** Replaces a staff member's roles. Must run inside a transaction. */
@@ -36,7 +38,7 @@ async function loadStaff(staffId?: number): Promise<StaffSummary[]> {
     const where = staffId === undefined ? '' : 'WHERE s.staff_id = ?';
     const rows = await runQuery<RowDataPacket[]>(
         `SELECT s.staff_id, s.first_name, s.last_name, s.email, s.access_level, s.is_active, s.must_change_password,
-                sr.role, sr.is_primary
+                s.min_rest_hours, s.max_weekly_hours, sr.role, sr.is_primary
          FROM staff s
          LEFT JOIN staff_roles sr ON sr.staff_id = s.staff_id
          ${where}
@@ -58,6 +60,8 @@ async function loadStaff(staffId?: number): Promise<StaffSummary[]> {
                 must_change_password: Boolean(row.must_change_password),
                 roles: [],
                 primary_role: null,
+                min_rest_hours: row.min_rest_hours,
+                max_weekly_hours: row.max_weekly_hours,
             };
             byId.set(row.staff_id, staff);
         }
@@ -214,6 +218,44 @@ staffRouter.patch('/:id/status', async (req: Request, res: Response) => {
         res.json(updated);
     } catch (error) {
         console.error('Update status failed:', error);
+        res.status(500).json({ error: 'Server error' });
+    }
+});
+
+/**
+ * PATCH /api/staff/:id/limits  body: { min_rest_hours: 0–24, max_weekly_hours: 1–100 or null (no limit) }
+ * Used by the roster's shift checks.
+ */
+staffRouter.patch('/:id/limits', async (req: Request, res: Response) => {
+    const manager = res.locals.user as AuthUser;
+    const staffId = staffIdParam(req);
+    if (staffId === null) return res.status(400).json({ error: 'Invalid staff id' });
+
+    const { min_rest_hours, max_weekly_hours } = req.body ?? {};
+    if (!Number.isInteger(min_rest_hours) || min_rest_hours < 0 || min_rest_hours > 24) {
+        return res.status(400).json({ error: 'Rest between shifts must be a whole number of hours from 0 to 24' });
+    }
+    if (max_weekly_hours !== null && (!Number.isInteger(max_weekly_hours) || max_weekly_hours < 1 || max_weekly_hours > 100)) {
+        return res.status(400).json({ error: 'Weekly hours limit must be a whole number from 1 to 100, or empty for no limit' });
+    }
+
+    try {
+        const [before] = await loadStaff(staffId);
+        if (!before) return res.status(404).json({ error: 'Staff member not found' });
+
+        await runQuery<ResultSetHeader>(
+            'UPDATE staff SET min_rest_hours = ?, max_weekly_hours = ? WHERE staff_id = ?',
+            [min_rest_hours, max_weekly_hours, staffId]
+        );
+        await logAudit(manager.staff_id, 'update', 'staff', staffId, {
+            before: { min_rest_hours: before.min_rest_hours, max_weekly_hours: before.max_weekly_hours },
+            after: { min_rest_hours, max_weekly_hours },
+        });
+
+        const [after] = await loadStaff(staffId);
+        res.json(after);
+    } catch (error) {
+        console.error('Update limits failed:', error);
         res.status(500).json({ error: 'Server error' });
     }
 });
