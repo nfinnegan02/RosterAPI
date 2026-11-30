@@ -1,0 +1,409 @@
+import { Router, type Request, type Response } from 'express';
+import { type Connection, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
+import { runQuery, withTransaction } from './dbconn.ts';
+import { requireAuth, requireManager, type AuthUser } from './auth.ts';
+import { logAudit } from './audit.ts';
+import { isRole, type Role } from './object/Role.ts';
+
+/**
+ * Dates and times travel as plain local strings, never JS Dates, so nothing
+ * gets shifted by time zones on the way through (same approach as availability.ts).
+ *   week_start: 'YYYY-MM-DD' (always a Monday)
+ *   start_at / end_at: 'YYYY-MM-DDTHH:MM'
+ * Strings in these formats sort and compare correctly as plain text.
+ */
+const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const DATETIME_PATTERN = /^\d{4}-\d{2}-\d{2}T([01]\d|2[0-3]):[0-5]\d$/;
+const MAX_SHIFT_HOURS = 16;
+const MAX_NOTES_LENGTH = 255;
+
+type Shift = {
+    shift_id: number;
+    roster_id: number;
+    role: Role;
+    staff_id: number | null;   // null = unfilled
+    start_at: string;
+    end_at: string;
+    notes: string | null;
+};
+
+type Roster = {
+    roster_id: number;
+    week_start: string;
+    status: 'draft' | 'published';
+    published_at: string | null;
+    /** Published, but shifts have been changed since. */
+    has_unpublished_changes: boolean;
+};
+
+// ---------- helpers ----------
+
+/** Is this a real calendar date that falls on a Monday? */
+function isMonday(value: string): boolean {
+    if (!DATE_PATTERN.test(value)) return false;
+    const date = new Date(`${value}T00:00:00Z`);
+    return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value && date.getUTCDay() === 1;
+}
+
+function isRealDateTime(value: string): boolean {
+    if (!DATETIME_PATTERN.test(value)) return false;
+    const date = new Date(`${value}:00Z`);
+    return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 16) === value;
+}
+
+/** 'YYYY-MM-DD' plus n days. */
+function addDays(day: string, n: number): string {
+    const date = new Date(`${day}T00:00:00Z`);
+    date.setUTCDate(date.getUTCDate() + n);
+    return date.toISOString().slice(0, 10);
+}
+
+function hoursBetween(start: string, end: string): number {
+    return (Date.parse(`${end}:00Z`) - Date.parse(`${start}:00Z`)) / 3_600_000;
+}
+
+/** Reads :id from the URL, or null if it isn't a positive whole number. */
+function idParam(req: Request): number | null {
+    const id = Number(req.params.id);
+    return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+const SHIFT_COLUMNS = `
+    shift_id, roster_id, role, staff_id,
+    DATE_FORMAT(start_at, '%Y-%m-%dT%H:%i') AS start_at,
+    DATE_FORMAT(end_at, '%Y-%m-%dT%H:%i') AS end_at,
+    notes`;
+
+const ROSTER_COLUMNS = `
+    roster_id, DATE_FORMAT(week_start, '%Y-%m-%d') AS week_start, status,
+    DATE_FORMAT(published_at, '%Y-%m-%dT%H:%i') AS published_at,
+    (status = 'published' AND updated_at > published_at) AS has_unpublished_changes`;
+
+function toShift(row: RowDataPacket): Shift {
+    return {
+        shift_id: row.shift_id,
+        roster_id: row.roster_id,
+        role: row.role,
+        staff_id: row.staff_id,
+        start_at: row.start_at,
+        end_at: row.end_at,
+        notes: row.notes,
+    };
+}
+
+function toRoster(row: RowDataPacket): Roster {
+    return {
+        roster_id: row.roster_id,
+        week_start: row.week_start,
+        status: row.status,
+        published_at: row.published_at,
+        has_unpublished_changes: Boolean(row.has_unpublished_changes),
+    };
+}
+
+async function loadRoster(rosterId: number): Promise<Roster | null> {
+    const [row] = await runQuery<RowDataPacket[]>(`SELECT ${ROSTER_COLUMNS} FROM rosters WHERE roster_id = ?`, [rosterId]);
+    return row ? toRoster(row) : null;
+}
+
+async function loadShift(shiftId: number): Promise<Shift | null> {
+    const [row] = await runQuery<RowDataPacket[]>(`SELECT ${SHIFT_COLUMNS} FROM shifts WHERE shift_id = ?`, [shiftId]);
+    return row ? toShift(row) : null;
+}
+
+/** Marks the roster as changed, so a published roster shows "unpublished changes". */
+async function touchRoster(rosterId: number): Promise<void> {
+    await runQuery<ResultSetHeader>('UPDATE rosters SET updated_at = NOW() WHERE roster_id = ?', [rosterId]);
+}
+
+type ShiftInput = Omit<Shift, 'shift_id' | 'roster_id'>;
+
+/** Checks the request body's shape. Returns the cleaned shift or an error message. */
+function parseShiftBody(body: unknown): ShiftInput | { error: string } {
+    const { role, staff_id, start_at, end_at, notes } = (body ?? {}) as Record<string, unknown>;
+
+    if (!isRole(role)) return { error: 'Invalid or missing role' };
+
+    const staffId = staff_id ?? null;
+    if (staffId !== null && !(Number.isInteger(staffId) && (staffId as number) > 0)) {
+        return { error: 'staff_id must be null (unfilled) or a staff id' };
+    }
+    if (typeof start_at !== 'string' || !isRealDateTime(start_at)) {
+        return { error: 'start_at must be a date and time like 2026-12-07T09:00' };
+    }
+    if (typeof end_at !== 'string' || !isRealDateTime(end_at)) {
+        return { error: 'end_at must be a date and time like 2026-12-07T17:00' };
+    }
+    if (end_at <= start_at) return { error: 'The shift must end after it starts' };
+    if (hoursBetween(start_at, end_at) > MAX_SHIFT_HOURS) {
+        return { error: `A shift can't be longer than ${MAX_SHIFT_HOURS} hours` };
+    }
+    if (notes !== undefined && notes !== null && typeof notes !== 'string') return { error: 'notes must be text' };
+    if (typeof notes === 'string' && notes.length > MAX_NOTES_LENGTH) {
+        return { error: `Notes can be at most ${MAX_NOTES_LENGTH} characters` };
+    }
+
+    return {
+        role,
+        staff_id: staffId as number | null,
+        start_at,
+        end_at,
+        notes: typeof notes === 'string' && notes.trim() ? notes.trim() : null,
+    };
+}
+
+/**
+ * Checks a shift against the database: it starts in the roster's week, and the
+ * person (if any) is active, can work that role and isn't already on another shift then.
+ * Returns an error message, or null if it's fine.
+ */
+async function checkShiftRules(roster: Roster, shift: ShiftInput, ignoreShiftId: number | null): Promise<string | null> {
+    const shiftDay = shift.start_at.slice(0, 10);
+    if (shiftDay < roster.week_start || shiftDay >= addDays(roster.week_start, 7)) {
+        return `The shift must start in the week of ${roster.week_start}`;
+    }
+
+    if (shift.staff_id === null) return null;
+
+    const people = await runQuery<RowDataPacket[]>(
+        `SELECT s.first_name, s.is_active, sr.role
+         FROM staff s
+         LEFT JOIN staff_roles sr ON sr.staff_id = s.staff_id AND sr.role = ?
+         WHERE s.staff_id = ?`,
+        [shift.role, shift.staff_id]
+    );
+    const person = people[0];
+    if (!person) return 'That staff member does not exist';
+    if (!person.is_active) return `${person.first_name} is inactive and can't be given shifts`;
+    if (!person.role) return `${person.first_name} isn't set up to work as ${shift.role}`;
+
+    const clashes = await runQuery<RowDataPacket[]>(
+        `SELECT 1 FROM shifts
+         WHERE staff_id = ? AND shift_id <> ? AND start_at < ? AND end_at > ?
+         LIMIT 1`,
+        [shift.staff_id, ignoreShiftId ?? 0, shift.end_at, shift.start_at]
+    );
+    if (clashes.length > 0) return `${person.first_name} already has a shift that overlaps this one`;
+
+    return null;
+}
+
+// ---------- /api/rosters (managers only) ----------
+
+export const rostersRouter = Router();
+rostersRouter.use(requireAuth, requireManager);
+
+/**
+ * GET /api/rosters?week=YYYY-MM-DD (a Monday)
+ * The draft roster for that week with all its shifts. Creates an empty draft
+ * if the week has no roster yet, so the frontend always gets a roster_id.
+ */
+rostersRouter.get('/', async (req: Request, res: Response) => {
+    const week = req.query.week;
+    if (typeof week !== 'string' || !isMonday(week)) {
+        return res.status(400).json({ error: 'week must be a Monday, like 2026-12-07' });
+    }
+
+    try {
+        // week_start is UNIQUE, so this does nothing if the roster already exists
+        await runQuery<ResultSetHeader>('INSERT IGNORE INTO rosters (week_start) VALUES (?)', [week]);
+
+        const [row] = await runQuery<RowDataPacket[]>(`SELECT ${ROSTER_COLUMNS} FROM rosters WHERE week_start = ?`, [week]);
+        const roster = toRoster(row);
+        const shifts = await runQuery<RowDataPacket[]>(
+            `SELECT ${SHIFT_COLUMNS} FROM shifts WHERE roster_id = ? ORDER BY start_at, role`,
+            [roster.roster_id]
+        );
+
+        res.json({ ...roster, shifts: shifts.map(toShift) });
+    } catch (error) {
+        console.error('Load roster failed:', error);
+        res.status(500).json({ error: 'Server error' });
+    }
+});
+
+/** POST /api/rosters/:id/shifts  body: { role, staff_id (or null), start_at, end_at, notes? } */
+rostersRouter.post('/:id/shifts', async (req: Request, res: Response) => {
+    const manager = res.locals.user as AuthUser;
+    const rosterId = idParam(req);
+    if (rosterId === null) return res.status(400).json({ error: 'Invalid roster id' });
+
+    const input = parseShiftBody(req.body);
+    if ('error' in input) return res.status(400).json({ error: input.error });
+
+    try {
+        const roster = await loadRoster(rosterId);
+        if (!roster) return res.status(404).json({ error: 'Roster not found' });
+
+        const problem = await checkShiftRules(roster, input, null);
+        if (problem) return res.status(409).json({ error: problem });
+
+        const result = await runQuery<ResultSetHeader>(
+            `INSERT INTO shifts (roster_id, role, staff_id, start_at, end_at, notes)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [rosterId, input.role, input.staff_id, input.start_at, input.end_at, input.notes]
+        );
+        await touchRoster(rosterId);
+        await logAudit(manager.staff_id, 'create', 'shift', result.insertId, { roster_id: rosterId, ...input });
+
+        res.status(201).json(await loadShift(result.insertId));
+    } catch (error) {
+        console.error('Add shift failed:', error);
+        res.status(500).json({ error: 'Server error' });
+    }
+});
+
+/**
+ * PUT /api/rosters/:id/publish
+ * Replaces the week's published shifts with a copy of the current draft.
+ * Staff only ever see published_shifts, so draft edits stay private until this runs.
+ */
+rostersRouter.put('/:id/publish', async (req: Request, res: Response) => {
+    const manager = res.locals.user as AuthUser;
+    const rosterId = idParam(req);
+    if (rosterId === null) return res.status(400).json({ error: 'Invalid roster id' });
+
+    try {
+        const roster = await loadRoster(rosterId);
+        if (!roster) return res.status(404).json({ error: 'Roster not found' });
+
+        const shiftCount = await withTransaction(async (conn: Connection) => {
+            // Clear the old copy first, so publishing twice doesn't duplicate shifts
+            await conn.execute('DELETE FROM published_shifts WHERE roster_id = ?', [rosterId]);
+            const [copied] = await conn.execute<ResultSetHeader>(
+                `INSERT INTO published_shifts (shift_id, roster_id, role, staff_id, start_at, end_at, notes)
+                 SELECT shift_id, roster_id, role, staff_id, start_at, end_at, notes
+                 FROM shifts WHERE roster_id = ?`,
+                [rosterId]
+            );
+            // Set updated_at explicitly so it matches published_at (no "unpublished changes")
+            await conn.execute(
+                `UPDATE rosters
+                 SET status = 'published', published_at = NOW(), published_by = ?, updated_at = published_at
+                 WHERE roster_id = ?`,
+                [manager.staff_id, rosterId]
+            );
+            return copied.affectedRows;
+        });
+
+        await logAudit(manager.staff_id, 'publish', 'roster', rosterId, { week_start: roster.week_start, shifts: shiftCount });
+        res.json(await loadRoster(rosterId));
+    } catch (error) {
+        console.error('Publish roster failed:', error);
+        res.status(500).json({ error: 'Server error' });
+    }
+});
+
+// ---------- /api/shifts (managers only) ----------
+
+export const shiftsRouter = Router();
+shiftsRouter.use(requireAuth, requireManager);
+
+/** PUT /api/shifts/:id  body: same as creating a shift (replaces every field) */
+shiftsRouter.put('/:id', async (req: Request, res: Response) => {
+    const manager = res.locals.user as AuthUser;
+    const shiftId = idParam(req);
+    if (shiftId === null) return res.status(400).json({ error: 'Invalid shift id' });
+
+    const input = parseShiftBody(req.body);
+    if ('error' in input) return res.status(400).json({ error: input.error });
+
+    try {
+        const before = await loadShift(shiftId);
+        if (!before) return res.status(404).json({ error: 'Shift not found' });
+        const roster = await loadRoster(before.roster_id);
+        if (!roster) return res.status(404).json({ error: 'Roster not found' });
+
+        const problem = await checkShiftRules(roster, input, shiftId);
+        if (problem) return res.status(409).json({ error: problem });
+
+        await runQuery<ResultSetHeader>(
+            `UPDATE shifts SET role = ?, staff_id = ?, start_at = ?, end_at = ?, notes = ? WHERE shift_id = ?`,
+            [input.role, input.staff_id, input.start_at, input.end_at, input.notes, shiftId]
+        );
+        await touchRoster(before.roster_id);
+        await logAudit(manager.staff_id, 'update', 'shift', shiftId, { before, after: input });
+
+        res.json(await loadShift(shiftId));
+    } catch (error) {
+        console.error('Update shift failed:', error);
+        res.status(500).json({ error: 'Server error' });
+    }
+});
+
+/** DELETE /api/shifts/:id */
+shiftsRouter.delete('/:id', async (req: Request, res: Response) => {
+    const manager = res.locals.user as AuthUser;
+    const shiftId = idParam(req);
+    if (shiftId === null) return res.status(400).json({ error: 'Invalid shift id' });
+
+    try {
+        const before = await loadShift(shiftId);
+        if (!before) return res.status(404).json({ error: 'Shift not found' });
+
+        await runQuery<ResultSetHeader>('DELETE FROM shifts WHERE shift_id = ?', [shiftId]);
+        await touchRoster(before.roster_id);
+        await logAudit(manager.staff_id, 'delete', 'shift', shiftId, { before });
+
+        res.status(204).end();
+    } catch (error) {
+        console.error('Delete shift failed:', error);
+        res.status(500).json({ error: 'Server error' });
+    }
+});
+
+// ---------- /api/rota (everyone signed in) ----------
+
+export const rotaRouter = Router();
+rotaRouter.use(requireAuth);
+
+/**
+ * GET /api/rota?week=YYYY-MM-DD (a Monday)
+ * The PUBLISHED shifts for that week, for the Home page. Empty if not published yet.
+ */
+rotaRouter.get('/', async (req: Request, res: Response) => {
+    const week = req.query.week;
+    if (typeof week !== 'string' || !isMonday(week)) {
+        return res.status(400).json({ error: 'week must be a Monday, like 2026-12-07' });
+    }
+
+    try {
+        const [roster] = await runQuery<RowDataPacket[]>(
+            `SELECT roster_id, DATE_FORMAT(published_at, '%Y-%m-%dT%H:%i') AS published_at
+             FROM rosters WHERE week_start = ? AND status = 'published'`,
+            [week]
+        );
+        if (!roster) return res.json({ week_start: week, published_at: null, shifts: [] });
+
+        // Names only, no emails: every staff member can see this
+        const rows = await runQuery<RowDataPacket[]>(
+            `SELECT ps.shift_id, ps.role, ps.staff_id, s.first_name, s.last_name,
+                    DATE_FORMAT(ps.start_at, '%Y-%m-%dT%H:%i') AS start_at,
+                    DATE_FORMAT(ps.end_at, '%Y-%m-%dT%H:%i') AS end_at,
+                    ps.notes
+             FROM published_shifts ps
+             LEFT JOIN staff s ON s.staff_id = ps.staff_id
+             WHERE ps.roster_id = ?
+             ORDER BY ps.start_at, ps.role`,
+            [roster.roster_id]
+        );
+
+        res.json({
+            week_start: week,
+            published_at: roster.published_at,
+            shifts: rows.map(row => ({
+                shift_id: row.shift_id,
+                role: row.role,
+                staff_id: row.staff_id,
+                first_name: row.first_name,
+                last_name: row.last_name,
+                start_at: row.start_at,
+                end_at: row.end_at,
+                notes: row.notes,
+            })),
+        });
+    } catch (error) {
+        console.error('Load rota failed:', error);
+        res.status(500).json({ error: 'Server error' });
+    }
+});

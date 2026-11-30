@@ -4,6 +4,8 @@ import connection from './dbconn.ts';
 import { ensureSchema } from './initSchema.ts';
 import { authRouter } from './auth.ts';
 import { staffRouter, rolesRouter } from './staff.ts';
+import { availabilityRouter } from './availability.ts';
+import { rostersRouter, shiftsRouter, rotaRouter } from './rosters.ts';
 import { ensureAdmin } from './seedAdmin.ts';
 
 const app: Express = express();
@@ -18,10 +20,10 @@ app.get('/', (req: Request, res: Response) => {
 app.use('/api/auth', authRouter);
 app.use('/api/staff', staffRouter);
 app.use('/api/roles', rolesRouter);
-
-// Protect other routes like this:
-// app.get('/api/shifts', requireAuth, handler);
-// app.post('/api/shifts', requireAuth, requireManager, handler);
+app.use('/api/availability', availabilityRouter);
+app.use('/api/rosters', rostersRouter);
+app.use('/api/shifts', shiftsRouter);
+app.use('/api/rota', rotaRouter);
 
 try {
   await ensureSchema();

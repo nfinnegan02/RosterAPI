@@ -53,7 +53,14 @@ export async function closeConnection(conn: Connection = connection): Promise<vo
     }
 }
 
-export async function runQuery<T extends mysql.RowDataPacket[]>(query: string, params?: any[]): Promise<T> {
+/**
+ * SELECT: runQuery<RowDataPacket[]>(...) returns the rows.
+ * INSERT/UPDATE/DELETE: runQuery<ResultSetHeader>(...) returns { insertId, affectedRows, ... }.
+ */
+export async function runQuery<T extends mysql.RowDataPacket[] | mysql.ResultSetHeader = mysql.RowDataPacket[]>(
+    query: string,
+    params?: any[]
+): Promise<T> {
     if (!connection) {
         throw new Error('Database connection is not established');
     }
