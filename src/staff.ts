@@ -2,13 +2,13 @@ import { Router, type Request, type Response } from 'express';
 import { type Connection, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
 import { runQuery, withTransaction } from './dbconn.ts';
 import { requireAuth, requireManager, type AuthUser } from './auth.ts';
-import { generateTemporaryPassword, hashPassword } from './passwords.ts';
+import { findCognitoUser, inviteCognitoUser, setCognitoUserEnabled } from './cognito.ts';
 import { logAudit } from './audit.ts';
 import { ROLES, parseRoleSelection, type Role } from './object/Role.ts';
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-/** What managers see in the staff list (no password hash). */
+/** What managers see in the staff list. */
 type StaffSummary = {
     staff_id: number;
     first_name: string;
@@ -16,7 +16,6 @@ type StaffSummary = {
     email: string;
     access_level: 'manager' | 'staff';
     is_active: boolean;
-    must_change_password: boolean;
     roles: Role[];
     primary_role: Role | null;
     min_rest_hours: number;          // hours off needed between shifts
@@ -37,7 +36,7 @@ async function saveRoles(conn: Connection, staffId: number, roles: Role[], prima
 async function loadStaff(staffId?: number): Promise<StaffSummary[]> {
     const where = staffId === undefined ? '' : 'WHERE s.staff_id = ?';
     const rows = await runQuery<RowDataPacket[]>(
-        `SELECT s.staff_id, s.first_name, s.last_name, s.email, s.access_level, s.is_active, s.must_change_password,
+        `SELECT s.staff_id, s.first_name, s.last_name, s.email, s.access_level, s.is_active,
                 s.min_rest_hours, s.max_weekly_hours, sr.role, sr.is_primary
          FROM staff s
          LEFT JOIN staff_roles sr ON sr.staff_id = s.staff_id
@@ -57,7 +56,6 @@ async function loadStaff(staffId?: number): Promise<StaffSummary[]> {
                 email: row.email,
                 access_level: row.access_level,
                 is_active: Boolean(row.is_active),
-                must_change_password: Boolean(row.must_change_password),
                 roles: [],
                 primary_role: null,
                 min_rest_hours: row.min_rest_hours,
@@ -105,8 +103,8 @@ staffRouter.get('/', async (req: Request, res: Response) => {
 
 /**
  * POST /api/staff
- * Creates a staff member (optionally with roles) and a random temporary password,
- * which is returned ONCE so the manager can pass it on.
+ * Creates a staff member (optionally with roles) and their Cognito user.
+ * Cognito emails them a temporary password; they choose their own on first sign-in.
  */
 staffRouter.post('/', async (req: Request, res: Response) => {
     const manager = res.locals.user as AuthUser;
@@ -123,33 +121,40 @@ staffRouter.post('/', async (req: Request, res: Response) => {
         return res.status(400).json({ error: errors.join('. ') });
     }
 
-    const temporaryPassword = generateTemporaryPassword();
     const cleanEmail = email.trim().toLowerCase();
-    const passwordHash = await hashPassword(temporaryPassword);
 
     try {
+        let invited = false;
         const staffId = await withTransaction(async conn => {
             const [result] = await conn.execute<ResultSetHeader>(
-                `INSERT INTO staff (first_name, last_name, email, password_hash, access_level, must_change_password)
-                 VALUES (?, ?, ?, ?, ?, TRUE)`,
-                [first_name.trim(), last_name.trim(), cleanEmail, passwordHash, access_level]
+                'INSERT INTO staff (first_name, last_name, email, access_level) VALUES (?, ?, ?, ?)',
+                [first_name.trim(), last_name.trim(), cleanEmail, access_level]
             );
             await saveRoles(conn, result.insertId, selection.roles, selection.primary);
+
+            // Inside the transaction: if Cognito fails, the staff row is rolled back too.
+            // Someone who already has a Cognito user (e.g. added before) is just linked to it.
+            let sub = await findCognitoUser(cleanEmail);
+            if (!sub) {
+                sub = await inviteCognitoUser(cleanEmail);
+                invited = true;
+            }
+            await conn.execute('UPDATE staff SET cognito_sub = ? WHERE staff_id = ?', [sub, result.insertId]);
             return result.insertId;
         });
 
         await logAudit(manager.staff_id, 'create', 'staff', staffId, {
-            email: cleanEmail, access_level, roles: selection.roles, primary_role: selection.primary,
+            email: cleanEmail, access_level, roles: selection.roles, primary_role: selection.primary, invited,
         });
 
         const [staff] = await loadStaff(staffId);
-        res.status(201).json({ staff, temporaryPassword });
+        res.status(201).json({ staff, invited });
     } catch (error) {
         if ((error as { code?: string }).code === 'ER_DUP_ENTRY') {
             return res.status(409).json({ error: 'A staff member with that email already exists' });
         }
         console.error('Create staff failed:', error);
-        res.status(500).json({ error: 'Server error' });
+        res.status(500).json({ error: 'Could not create the sign-in account, please try again' });
     }
 });
 
@@ -212,6 +217,13 @@ staffRouter.patch('/:id/status', async (req: Request, res: Response) => {
         }
 
         await runQuery('UPDATE staff SET is_active = ? WHERE staff_id = ?', [is_active, staffId]);
+        // The database check already blocks them; this also stops Cognito signing them in
+        // and ends their existing sessions. Best effort: a failure here doesn't undo the change.
+        try {
+            await setCognitoUserEnabled(target.email, is_active);
+        } catch (error) {
+            console.error(`Could not ${is_active ? 'enable' : 'disable'} ${target.email} in Cognito:`, (error as Error).message);
+        }
         await logAudit(manager.staff_id, 'update', 'staff', staffId, { is_active: { before: target.is_active, after: is_active } });
 
         const [updated] = await loadStaff(staffId);

@@ -3,12 +3,11 @@ CREATE TABLE `staff` (
   `first_name` varchar(50) NOT NULL,
   `last_name` varchar(50) NOT NULL,
   `email` varchar(255) UNIQUE NOT NULL,
-  `password_hash` varchar(255) NOT NULL,
+  `cognito_sub` varchar(64) UNIQUE COMMENT 'links the row to the Amazon Cognito user (passwords live in Cognito)',
   `access_level` ENUM ('manager', 'staff') NOT NULL DEFAULT 'staff',
   `min_rest_hours` tinyint NOT NULL DEFAULT 11,
   `max_weekly_hours` tinyint,
   `is_active` bool NOT NULL DEFAULT true,
-  `must_change_password` bool NOT NULL DEFAULT false,
   `created_at` datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP)
 );
 

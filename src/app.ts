@@ -1,5 +1,4 @@
 import express, { type Express, type Request, type Response } from 'express';
-import cookieParser from 'cookie-parser';
 import connection from './dbconn.ts';
 import { ensureSchema } from './initSchema.ts';
 import { authRouter } from './auth.ts';
@@ -11,7 +10,6 @@ import { ensureAdmin } from './seedAdmin.ts';
 const app: Express = express();
 
 app.use(express.json());    // parses JSON bodies into req.body
-app.use(cookieParser());    // parses cookies into req.cookies
 
 app.get('/', (req: Request, res: Response) => {
   res.send(connection ? 'Connected to MySQL database' : 'Not connected to MySQL database');

@@ -8,9 +8,36 @@ export async function ensureSchema(): Promise<void> {
 
     if (rows[0].n > 0) {
         console.log('Schema is already initialized.');
+        await upgradeToCognito();
         return;
     }
 
     await runFileQuery(new URL('../db/init/01-schema.sql', import.meta.url));
     console.log('Schema initialized successfully.');
+}
+
+/**
+ * Databases created before the move to Cognito have password columns and no cognito_sub.
+ * Brings them in line with 01-schema.sql. Does nothing once done.
+ */
+async function upgradeToCognito(): Promise<void> {
+    const columns = await runQuery<RowDataPacket[]>(
+        `SELECT COLUMN_NAME AS name FROM information_schema.columns
+         WHERE table_schema = DATABASE() AND table_name = 'staff'`
+    );
+    const has = (name: string) => columns.some(c => c.name === name);
+
+    if (!has('cognito_sub')) {
+        await runQuery(
+            "ALTER TABLE staff ADD COLUMN cognito_sub varchar(64) UNIQUE COMMENT 'links the row to the Amazon Cognito user (passwords live in Cognito)' AFTER email"
+        );
+        console.log('Added staff.cognito_sub');
+    }
+    // Passwords are Cognito's job now: don't keep old hashes lying around
+    for (const old of ['password_hash', 'must_change_password']) {
+        if (has(old)) {
+            await runQuery(`ALTER TABLE staff DROP COLUMN ${old}`);
+            console.log(`Removed old column staff.${old}`);
+        }
+    }
 }

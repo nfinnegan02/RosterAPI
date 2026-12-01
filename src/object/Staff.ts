@@ -3,12 +3,11 @@ export type Staff = {
     first_name: string;
     last_name: string;
     email: string;
-    password_hash: string;
+    cognito_sub: string | null;
     access_level: 'manager' | 'staff';
     min_rest_hours: number;
     max_weekly_hours?: number;
     is_active: boolean;
-    must_change_password: boolean;
     created_at: Date;
 };
 
@@ -17,11 +16,10 @@ export type Staff = {
 //   `first_name` varchar(50) NOT NULL,
 //   `last_name` varchar(50) NOT NULL,
 //   `email` varchar(255) UNIQUE NOT NULL,
-//   `password_hash` varchar(255) NOT NULL,
+//   `cognito_sub` varchar(64) UNIQUE,
 //   `access_level` ENUM ('manager', 'staff') NOT NULL DEFAULT 'staff',
 //   `min_rest_hours` tinyint NOT NULL DEFAULT 11,
 //   `max_weekly_hours` tinyint,
 //   `is_active` bool NOT NULL DEFAULT true,
-//   `must_change_password` bool NOT NULL DEFAULT false,
 //   `created_at` datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP)
 // );
