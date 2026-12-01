@@ -6,6 +6,7 @@ import {
     AdminDisableUserCommand,
     AdminEnableUserCommand,
     AdminUserGlobalSignOutCommand,
+    AdminSetUserPasswordCommand,
     UserNotFoundException,
     type AttributeType,
 } from '@aws-sdk/client-cognito-identity-provider';
@@ -77,4 +78,27 @@ export async function setCognitoUserEnabled(email: string, enabled: boolean): Pr
         await cognito.send(new AdminDisableUserCommand(params));
         await cognito.send(new AdminUserGlobalSignOutCommand(params));
     }
+}
+
+/**
+ * For test data only: creates a Cognito user with a known, permanent password
+ * and sends no email. They still set up MFA the first time they sign in.
+ * Returns the new user's sub.
+ */
+export async function createTestCognitoUser(email: string, password: string): Promise<string> {
+    const result = await cognito.send(new AdminCreateUserCommand({
+        UserPoolId: USER_POOL_ID,
+        Username: email,
+        UserAttributes: [
+            { Name: 'email', Value: email },
+            { Name: 'email_verified', Value: 'true' },
+        ],
+        MessageAction: 'SUPPRESS',   // no invite email
+    }));
+    await cognito.send(new AdminSetUserPasswordCommand({
+        UserPoolId: USER_POOL_ID, Username: email, Password: password, Permanent: true,
+    }));
+    const sub = subOf(result.User?.Attributes);
+    if (!sub) throw new Error('Cognito did not return a user id');
+    return sub;
 }

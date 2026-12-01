@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "node --env-file=.env --watch src/app.ts",
     "start": "node --env-file=.env src/app.ts",
+    "seed": "node --env-file=.env src/seed.ts",
     "typecheck": "tsc"
   },
   "repository": {
