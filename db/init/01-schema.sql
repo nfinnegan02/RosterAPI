@@ -62,7 +62,7 @@ CREATE TABLE `audit_logs` (
   `audit_id` bigint PRIMARY KEY AUTO_INCREMENT,
   `actor_id` int,
   `action` ENUM ('create', 'update', 'delete', 'publish', 'login', 'denied') NOT NULL,
-  `entity_type` ENUM ('shift', 'roster', 'availability', 'staff', 'staff_role') NOT NULL,
+  `entity_type` ENUM ('shift', 'roster', 'availability', 'staff', 'staff_role', 'staffing') NOT NULL,
   `entity_id` int COMMENT 'no FK: can point at different tables',
   `roster_id` int,
   `details` json,

@@ -4,6 +4,7 @@ import { runQuery, withTransaction } from './dbconn.ts';
 import { requireAuth, requireManager, type AuthUser } from './auth.ts';
 import { logAudit } from './audit.ts';
 import { isRole, type Role } from './object/Role.ts';
+import { loadRequirements } from './staffing.ts';
 
 /**
  * Dates and times travel as plain local strings, never JS Dates, so nothing
@@ -247,6 +248,69 @@ function describeShift(start: string, end: string): string {
     return endDay === startDay ? times : `${times} (finishing ${describeDay(endDay)})`;
 }
 
+/** Monday of the current week in Ireland, 'YYYY-MM-DD'. */
+function currentMonday(): string {
+    const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Europe/Dublin' });
+    const weekday = new Date(`${today}T00:00:00Z`).getUTCDay();   // 0 = Sunday
+    return addDays(today, weekday === 0 ? -6 : 1 - weekday);
+}
+
+/**
+ * Adds unfilled shifts until the week has as many as the staffing needs ask for.
+ * Every shift already there (filled or not) with the same role, start and end counts
+ * towards the need, so running it again never duplicates and never removes anything.
+ * Returns how many shifts were added.
+ */
+export async function fillFromStaffingNeeds(roster: Roster): Promise<number> {
+    const requirements = await loadRequirements();
+    if (requirements.length === 0) return 0;
+
+    const slotKey = (role: string, start: string, end: string) => `${role}|${start}|${end}`;
+
+    // What the template asks for this week. Two lines for the same slot add up.
+    const needed = new Map<string, { role: Role; start_at: string; end_at: string; quantity: number }>();
+    for (const r of requirements) {
+        const day = addDays(roster.week_start, r.day_of_week);
+        const start_at = `${day}T${r.start_time}`;
+        const end_at = `${r.end_time > r.start_time ? day : addDays(day, 1)}T${r.end_time}`;   // overnight
+        const key = slotKey(r.role, start_at, end_at);
+        const slot = needed.get(key);
+        if (slot) slot.quantity += r.quantity;
+        else needed.set(key, { role: r.role, start_at, end_at, quantity: r.quantity });
+    }
+
+    // What the week already has
+    const have = new Map<string, number>();
+    const existing = await runQuery<RowDataPacket[]>(`SELECT ${SHIFT_COLUMNS} FROM shifts WHERE roster_id = ?`, [roster.roster_id]);
+    for (const shift of existing) {
+        const key = slotKey(shift.role, shift.start_at, shift.end_at);
+        have.set(key, (have.get(key) ?? 0) + 1);
+    }
+
+    const toAdd = [...needed].flatMap(([key, slot]) =>
+        Array.from({ length: Math.max(0, slot.quantity - (have.get(key) ?? 0)) }, () => slot));
+    if (toAdd.length === 0) return 0;
+
+    await withTransaction(async conn => {
+        for (const slot of toAdd) {
+            await conn.execute(
+                'INSERT INTO shifts (roster_id, role, staff_id, start_at, end_at) VALUES (?, ?, NULL, ?, ?)',
+                [roster.roster_id, slot.role, slot.start_at, slot.end_at]
+            );
+        }
+        await conn.execute('UPDATE rosters SET updated_at = NOW() WHERE roster_id = ?', [roster.roster_id]);
+    });
+    return toAdd.length;
+}
+
+async function loadShifts(rosterId: number): Promise<Shift[]> {
+    const rows = await runQuery<RowDataPacket[]>(
+        `SELECT ${SHIFT_COLUMNS} FROM shifts WHERE roster_id = ? ORDER BY start_at, role`,
+        [rosterId]
+    );
+    return rows.map(toShift);
+}
+
 // ---------- /api/rosters (managers only) ----------
 
 export const rostersRouter = Router();
@@ -254,8 +318,9 @@ rostersRouter.use(requireAuth, requireManager);
 
 /**
  * GET /api/rosters?week=YYYY-MM-DD (a Monday)
- * The draft roster for that week with all its shifts. Creates an empty draft
- * if the week has no roster yet, so the frontend always gets a roster_id.
+ * The draft roster for that week with all its shifts. Creates a draft if the week
+ * has no roster yet, so the frontend always gets a roster_id. A new draft for this
+ * week or later starts with unfilled shifts from the staffing needs.
  */
 rostersRouter.get('/', async (req: Request, res: Response) => {
     const week = req.query.week;
@@ -265,16 +330,21 @@ rostersRouter.get('/', async (req: Request, res: Response) => {
 
     try {
         // week_start is UNIQUE, so this does nothing if the roster already exists
-        await runQuery<ResultSetHeader>('INSERT IGNORE INTO rosters (week_start) VALUES (?)', [week]);
+        const created = await runQuery<ResultSetHeader>('INSERT IGNORE INTO rosters (week_start) VALUES (?)', [week]);
 
         const [row] = await runQuery<RowDataPacket[]>(`SELECT ${ROSTER_COLUMNS} FROM rosters WHERE week_start = ?`, [week]);
         const roster = toRoster(row);
-        const shifts = await runQuery<RowDataPacket[]>(
-            `SELECT ${SHIFT_COLUMNS} FROM shifts WHERE roster_id = ? ORDER BY start_at, role`,
-            [roster.roster_id]
-        );
 
-        res.json({ ...roster, shifts: shifts.map(toShift) });
+        // Only the request that actually created the roster fills it, and never for past weeks
+        if (created.affectedRows === 1 && week >= currentMonday()) {
+            const added = await fillFromStaffingNeeds(roster);
+            if (added > 0) {
+                await logAudit((res.locals.user as AuthUser).staff_id, 'create', 'roster', roster.roster_id,
+                    { week_start: week, unfilled_shifts_from_staffing_needs: added });
+            }
+        }
+
+        res.json({ ...roster, shifts: await loadShifts(roster.roster_id) });
     } catch (error) {
         console.error('Load roster failed:', error);
         res.status(500).json({ error: 'Server error' });
@@ -308,6 +378,32 @@ rostersRouter.post('/:id/shifts', async (req: Request, res: Response) => {
         res.status(201).json(await loadShift(result.insertId));
     } catch (error) {
         console.error('Add shift failed:', error);
+        res.status(500).json({ error: 'Server error' });
+    }
+});
+
+/**
+ * POST /api/rosters/:id/fill
+ * Tops the week up with unfilled shifts from the staffing needs.
+ * Returns { added, shifts } with the week's full shift list.
+ */
+rostersRouter.post('/:id/fill', async (req: Request, res: Response) => {
+    const manager = res.locals.user as AuthUser;
+    const rosterId = idParam(req);
+    if (rosterId === null) return res.status(400).json({ error: 'Invalid roster id' });
+
+    try {
+        const roster = await loadRoster(rosterId);
+        if (!roster) return res.status(404).json({ error: 'Roster not found' });
+
+        const added = await fillFromStaffingNeeds(roster);
+        if (added > 0) {
+            await logAudit(manager.staff_id, 'update', 'roster', rosterId,
+                { week_start: roster.week_start, unfilled_shifts_from_staffing_needs: added });
+        }
+        res.json({ added, shifts: await loadShifts(rosterId) });
+    } catch (error) {
+        console.error('Fill roster failed:', error);
         res.status(500).json({ error: 'Server error' });
     }
 });

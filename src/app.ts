@@ -6,6 +6,7 @@ import { authRouter } from './auth.ts';
 import { staffRouter, rolesRouter } from './staff.ts';
 import { availabilityRouter } from './availability.ts';
 import { rostersRouter, shiftsRouter, rotaRouter } from './rosters.ts';
+import { staffingRouter } from './staffing.ts';
 import { ensureAdmin } from './seedAdmin.ts';
 
 const app: Express = express();
@@ -31,6 +32,7 @@ app.use('/api/availability', availabilityRouter);
 app.use('/api/rosters', rostersRouter);
 app.use('/api/shifts', shiftsRouter);
 app.use('/api/rota', rotaRouter);
+app.use('/api/staffing', staffingRouter);
 
 try {
   await ensureSchema();

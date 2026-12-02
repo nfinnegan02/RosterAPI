@@ -1,7 +1,7 @@
 import { runQuery } from './dbconn.ts';
 
 type AuditAction = 'create' | 'update' | 'delete' | 'publish' | 'login' | 'denied';
-type AuditEntity = 'shift' | 'roster' | 'availability' | 'staff' | 'staff_role';
+type AuditEntity = 'shift' | 'roster' | 'availability' | 'staff' | 'staff_role' | 'staffing';
 
 /** Records who did what. Never put passwords or hashes in `details`. */
 export async function logAudit(

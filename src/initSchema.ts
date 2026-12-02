@@ -9,11 +9,21 @@ export async function ensureSchema(): Promise<void> {
     if (rows[0].n > 0) {
         console.log('Schema is already initialized.');
         await upgradeToCognito();
-        return;
+    } else {
+        await runFileQuery(new URL('../db/init/01-schema.sql', import.meta.url));
+        console.log('Schema initialized successfully.');
     }
+    await addStaffingTable();
+}
 
-    await runFileQuery(new URL('../db/init/01-schema.sql', import.meta.url));
-    console.log('Schema initialized successfully.');
+/** Adds the staffing needs table (02-staffing.sql) to databases that don't have it yet. */
+async function addStaffingTable(): Promise<void> {
+    const found = await runQuery<RowDataPacket[]>(
+        `SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'staffing_requirements'`
+    );
+    if (found.length > 0) return;
+    await runFileQuery(new URL('../db/init/02-staffing.sql', import.meta.url));
+    console.log('Added the staffing_requirements table');
 }
 
 /**
