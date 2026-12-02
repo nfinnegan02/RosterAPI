@@ -59,6 +59,11 @@ function addDays(day: string, n: number): string {
     return date.toISOString().slice(0, 10);
 }
 
+/** 'YYYY-MM-DDTHH:MM' plus n hours. */
+function addHours(dateTime: string, n: number): string {
+    return new Date(Date.parse(`${dateTime}:00Z`) + n * 3_600_000).toISOString().slice(0, 16);
+}
+
 function hoursBetween(start: string, end: string): number {
     return (Date.parse(`${end}:00Z`) - Date.parse(`${start}:00Z`)) / 3_600_000;
 }
@@ -155,7 +160,10 @@ function parseShiftBody(body: unknown): ShiftInput | { error: string } {
 
 /**
  * Checks a shift against the database: it starts in the roster's week, and the
- * person (if any) is active, can work that role and isn't already on another shift then.
+ * person (if any) is active, can work that role and isn't already on another shift then,
+ * gets their minimum rest, and stays under their weekly hours. Back-to-back shifts count
+ * as one stretch of work: no rest is needed between them, but the stretch can't be
+ * longer than MAX_SHIFT_HOURS.
  * Returns an error message, or null if it's fine.
  */
 async function checkShiftRules(roster: Roster, shift: ShiftInput, ignoreShiftId: number | null): Promise<string | null> {
@@ -186,21 +194,46 @@ async function checkShiftRules(roster: Roster, shift: ShiftInput, ignoreShiftId:
     );
     if (clashes.length > 0) return `${person.first_name} already has a shift that overlaps this one`;
 
-    // Minimum rest between the end of one shift and the start of the next (either side of this one)
+    // Shifts that start the moment this one ends (or end as it starts) run on from it:
+    // they're one stretch of work, e.g. bar 12:30–18:00 then waiter 18:00–23:00
     const rest = Number(person.min_rest_hours);
+    const reach = rest + MAX_SHIFT_HOURS;   // far enough to find anything that matters on either side
+    const nearby = await runQuery<RowDataPacket[]>(
+        `SELECT DATE_FORMAT(start_at, '%Y-%m-%dT%H:%i') AS start_at, DATE_FORMAT(end_at, '%Y-%m-%dT%H:%i') AS end_at
+         FROM shifts
+         WHERE staff_id = ? AND shift_id <> ?
+           AND start_at < DATE_ADD(?, INTERVAL ? HOUR)
+           AND end_at > DATE_SUB(?, INTERVAL ? HOUR)
+         ORDER BY start_at`,
+        [shift.staff_id, ignoreShiftId ?? 0, shift.end_at, reach, shift.start_at, reach]
+    ) as { start_at: string; end_at: string }[];
+
+    const stretch = { start_at: shift.start_at, end_at: shift.end_at };
+    const others = [...nearby];
+    for (let grew = true; grew;) {
+        grew = false;
+        for (const [i, other] of others.entries()) {
+            if (other.end_at === stretch.start_at || other.start_at === stretch.end_at) {
+                if (other.start_at < stretch.start_at) stretch.start_at = other.start_at;
+                if (other.end_at > stretch.end_at) stretch.end_at = other.end_at;
+                others.splice(i, 1);
+                grew = true;
+                break;
+            }
+        }
+    }
+    const stretchHours = hoursBetween(stretch.start_at, stretch.end_at);
+    if (stretchHours > MAX_SHIFT_HOURS) {
+        return `${person.first_name} would work ${formatHours(stretchHours)} hours in a row ` +
+            `(${describeShift(stretch.start_at, stretch.end_at)}); the most is ${MAX_SHIFT_HOURS}`;
+    }
+
+    // Minimum rest before and after that stretch of work
     if (rest > 0) {
-        const tooClose = await runQuery<RowDataPacket[]>(
-            `SELECT DATE_FORMAT(start_at, '%Y-%m-%dT%H:%i') AS start_at, DATE_FORMAT(end_at, '%Y-%m-%dT%H:%i') AS end_at
-             FROM shifts
-             WHERE staff_id = ? AND shift_id <> ?
-               AND start_at < DATE_ADD(?, INTERVAL ? HOUR)
-               AND end_at > DATE_SUB(?, INTERVAL ? HOUR)
-             ORDER BY start_at
-             LIMIT 1`,
-            [shift.staff_id, ignoreShiftId ?? 0, shift.end_at, rest, shift.start_at, rest]
-        );
-        if (tooClose.length > 0) {
-            const other = tooClose[0];
+        const restStart = addHours(stretch.start_at, -rest);
+        const restEnd = addHours(stretch.end_at, rest);
+        const other = others.find(o => o.start_at < restEnd && o.end_at > restStart);
+        if (other) {
             return `${person.first_name} needs ${rest} hours' rest between shifts, ` +
                 `but also works ${describeShift(other.start_at, other.end_at)}`;
         }
@@ -256,14 +289,19 @@ function currentMonday(): string {
 }
 
 /**
- * Adds unfilled shifts until the week has as many as the staffing needs ask for.
- * Every shift already there (filled or not) with the same role, start and end counts
- * towards the need, so running it again never duplicates and never removes anything.
- * Returns how many shifts were added.
+ * Brings the week's unfilled shifts in line with the staffing needs.
+ *
+ * A need ("2 chefs, Mon 09:00–13:00") is met by any shift of that role that covers
+ * the whole time, so a chef on 09:00–17:00 counts. One long shift can cover several
+ * needs (a bartender on 12:30–23:00 covers 12:30–18:00 and 18:00–23:00), but counts
+ * once towards each.
+ *
+ * Unfilled shifts with exactly a need's role and times are that need's placeholders:
+ * the function adds placeholders for whatever isn't covered and deletes the ones that
+ * staff now cover. It never touches assigned shifts or unfilled shifts at other times.
  */
-export async function fillFromStaffingNeeds(roster: Roster): Promise<number> {
+export async function fillFromStaffingNeeds(roster: Roster): Promise<{ added: number; removed: number }> {
     const requirements = await loadRequirements();
-    if (requirements.length === 0) return 0;
 
     const slotKey = (role: string, start: string, end: string) => `${role}|${start}|${end}`;
 
@@ -278,18 +316,27 @@ export async function fillFromStaffingNeeds(roster: Roster): Promise<number> {
         if (slot) slot.quantity += r.quantity;
         else needed.set(key, { role: r.role, start_at, end_at, quantity: r.quantity });
     }
+    if (needed.size === 0) return { added: 0, removed: 0 };
 
-    // What the week already has
-    const have = new Map<string, number>();
-    const existing = await runQuery<RowDataPacket[]>(`SELECT ${SHIFT_COLUMNS} FROM shifts WHERE roster_id = ?`, [roster.roster_id]);
-    for (const shift of existing) {
-        const key = slotKey(shift.role, shift.start_at, shift.end_at);
-        have.set(key, (have.get(key) ?? 0) + 1);
+    const shifts = await runQuery<RowDataPacket[]>(
+        `SELECT ${SHIFT_COLUMNS} FROM shifts WHERE roster_id = ? ORDER BY shift_id`, [roster.roster_id]);
+    const isPlaceholder = (s: RowDataPacket) =>
+        s.staff_id === null && needed.has(slotKey(s.role, s.start_at, s.end_at));
+
+    const toAdd: { role: Role; start_at: string; end_at: string }[] = [];
+    const toRemove: number[] = [];
+    for (const [key, slot] of needed) {
+        // Strings like '2026-12-07T09:00' compare in time order
+        const covered = shifts.filter(s => !isPlaceholder(s) && s.role === slot.role &&
+            s.start_at <= slot.start_at && s.end_at >= slot.end_at).length;
+        const placeholders = shifts.filter(s => s.staff_id === null && slotKey(s.role, s.start_at, s.end_at) === key);
+        const wanted = Math.max(0, slot.quantity - covered);
+
+        for (let i = placeholders.length; i < wanted; i++) toAdd.push(slot);
+        // Remove the newest spare placeholders first
+        toRemove.push(...placeholders.slice(wanted).map(s => s.shift_id as number));
     }
-
-    const toAdd = [...needed].flatMap(([key, slot]) =>
-        Array.from({ length: Math.max(0, slot.quantity - (have.get(key) ?? 0)) }, () => slot));
-    if (toAdd.length === 0) return 0;
+    if (toAdd.length === 0 && toRemove.length === 0) return { added: 0, removed: 0 };
 
     await withTransaction(async conn => {
         for (const slot of toAdd) {
@@ -298,9 +345,12 @@ export async function fillFromStaffingNeeds(roster: Roster): Promise<number> {
                 [roster.roster_id, slot.role, slot.start_at, slot.end_at]
             );
         }
+        for (const shiftId of toRemove) {
+            await conn.execute('DELETE FROM shifts WHERE shift_id = ? AND staff_id IS NULL', [shiftId]);
+        }
         await conn.execute('UPDATE rosters SET updated_at = NOW() WHERE roster_id = ?', [roster.roster_id]);
     });
-    return toAdd.length;
+    return { added: toAdd.length, removed: toRemove.length };
 }
 
 async function loadShifts(rosterId: number): Promise<Shift[]> {
@@ -337,7 +387,7 @@ rostersRouter.get('/', async (req: Request, res: Response) => {
 
         // Only the request that actually created the roster fills it, and never for past weeks
         if (created.affectedRows === 1 && week >= currentMonday()) {
-            const added = await fillFromStaffingNeeds(roster);
+            const { added } = await fillFromStaffingNeeds(roster);
             if (added > 0) {
                 await logAudit((res.locals.user as AuthUser).staff_id, 'create', 'roster', roster.roster_id,
                     { week_start: week, unfilled_shifts_from_staffing_needs: added });
@@ -384,8 +434,8 @@ rostersRouter.post('/:id/shifts', async (req: Request, res: Response) => {
 
 /**
  * POST /api/rosters/:id/fill
- * Tops the week up with unfilled shifts from the staffing needs.
- * Returns { added, shifts } with the week's full shift list.
+ * Adds unfilled shifts for staffing needs nobody covers and removes ones staff now cover.
+ * Returns { added, removed, shifts } with the week's full shift list.
  */
 rostersRouter.post('/:id/fill', async (req: Request, res: Response) => {
     const manager = res.locals.user as AuthUser;
@@ -396,12 +446,12 @@ rostersRouter.post('/:id/fill', async (req: Request, res: Response) => {
         const roster = await loadRoster(rosterId);
         if (!roster) return res.status(404).json({ error: 'Roster not found' });
 
-        const added = await fillFromStaffingNeeds(roster);
-        if (added > 0) {
+        const { added, removed } = await fillFromStaffingNeeds(roster);
+        if (added > 0 || removed > 0) {
             await logAudit(manager.staff_id, 'update', 'roster', rosterId,
-                { week_start: roster.week_start, unfilled_shifts_from_staffing_needs: added });
+                { week_start: roster.week_start, unfilled_shifts_added: added, unfilled_shifts_removed: removed });
         }
-        res.json({ added, shifts: await loadShifts(rosterId) });
+        res.json({ added, removed, shifts: await loadShifts(rosterId) });
     } catch (error) {
         console.error('Fill roster failed:', error);
         res.status(500).json({ error: 'Server error' });
