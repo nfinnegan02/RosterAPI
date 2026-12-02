@@ -118,6 +118,29 @@ describe('Unfilled shifts from the staffing needs', () => {
         assert.deepEqual({ added: second.body.added, removed: second.body.removed }, { added: 0, removed: 0 });
     });
 
+    it('keeps an unfilled shift the manager adds by hand while they edit the roster', async () => {
+        const res = await addShift(null, 'host', '17:00', '22:00');
+        assert.ok(unfilled(res.shifts).includes('host 17:00-22:00'));
+    });
+
+    it('"Fill from staffing needs" rebuilds the Unfilled row after the needs change', async () => {
+        // Waiters now 10:00–16:00 instead of 09:00–15:00, and no chef needed
+        const needs = [
+            { day_of_week: 0, role: 'bartender', start_time: '12:30', end_time: '18:00', quantity: 1 },
+            { day_of_week: 0, role: 'bartender', start_time: '18:00', end_time: '23:00', quantity: 1 },
+            { day_of_week: 0, role: 'waiter', start_time: '10:00', end_time: '16:00', quantity: 2 },
+            { day_of_week: 6, role: 'bartender', start_time: '20:00', end_time: '02:00', quantity: 1 },
+        ];
+        await api(manager, 'PUT', '/api/staffing', { requirements: needs });
+        const res = await api(manager, 'POST', `/api/rosters/${rosterId}/fill`);
+        assert.equal(res.status, 200);
+        // Niamh's 09:00–15:00 doesn't cover 10:00–16:00, so both waiters are needed.
+        // Gone: the old waiter and chef placeholders, and the hand-added host shift.
+        assert.deepEqual(unfilled(res.body.shifts),
+            ['bartender 20:00-02:00', 'waiter 10:00-16:00', 'waiter 10:00-16:00']);
+        assert.deepEqual({ added: res.body.added, removed: res.body.removed }, { added: 2, removed: 3 });
+    });
+
     it('never removes or changes shifts people are assigned to', async () => {
         const week = await api(manager, 'GET', `/api/rosters?week=${WEEK}`);
         const assigned = week.body.shifts.filter((s: Shift) => s.staff_id !== null);

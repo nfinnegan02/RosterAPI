@@ -298,9 +298,17 @@ function currentMonday(): string {
  *
  * Unfilled shifts with exactly a need's role and times are that need's placeholders:
  * the function adds placeholders for whatever isn't covered and deletes the ones that
- * staff now cover. It never touches assigned shifts or unfilled shifts at other times.
+ * staff now cover. It never touches assigned shifts.
+ *
+ * mode 'keep-others' (after a manager edits one shift): unfilled shifts that don't match
+ *   any need are left alone, and count as cover, since the manager may have added them by hand.
+ * mode 'replace' ("Fill from staffing needs", or saving the needs): the Unfilled row is
+ *   rebuilt from the needs, so unfilled shifts from old needs (or added by hand) are removed.
+ *   Only assigned shifts count as cover.
  */
-export async function fillFromStaffingNeeds(roster: Roster): Promise<{ added: number; removed: number }> {
+export async function fillFromStaffingNeeds(
+    roster: Roster, mode: 'replace' | 'keep-others' = 'replace',
+): Promise<{ added: number; removed: number }> {
     const requirements = await loadRequirements();
 
     const slotKey = (role: string, start: string, end: string) => `${role}|${start}|${end}`;
@@ -316,15 +324,19 @@ export async function fillFromStaffingNeeds(roster: Roster): Promise<{ added: nu
         if (slot) slot.quantity += r.quantity;
         else needed.set(key, { role: r.role, start_at, end_at, quantity: r.quantity });
     }
-    if (needed.size === 0) return { added: 0, removed: 0 };
+    if (needed.size === 0 && mode === 'keep-others') return { added: 0, removed: 0 };
 
     const shifts = await runQuery<RowDataPacket[]>(
         `SELECT ${SHIFT_COLUMNS} FROM shifts WHERE roster_id = ? ORDER BY shift_id`, [roster.roster_id]);
     const isPlaceholder = (s: RowDataPacket) =>
-        s.staff_id === null && needed.has(slotKey(s.role, s.start_at, s.end_at));
+        s.staff_id === null && (mode === 'replace' || needed.has(slotKey(s.role, s.start_at, s.end_at)));
 
     const toAdd: { role: Role; start_at: string; end_at: string }[] = [];
-    const toRemove: number[] = [];
+    // In replace mode, unfilled shifts that match no current need go
+    const toRemove: number[] = mode === 'replace'
+        ? shifts.filter(s => s.staff_id === null && !needed.has(slotKey(s.role, s.start_at, s.end_at)))
+            .map(s => s.shift_id as number)
+        : [];
     for (const [key, slot] of needed) {
         // Strings like '2026-12-07T09:00' compare in time order
         const covered = shifts.filter(s => !isPlaceholder(s) && s.role === slot.role &&
@@ -359,7 +371,7 @@ export async function fillFromStaffingNeeds(roster: Roster): Promise<{ added: nu
  */
 async function refreshUnfilled(roster: Roster, managerId: number): Promise<Shift[]> {
     if (roster.week_start >= currentMonday()) {
-        const { added, removed } = await fillFromStaffingNeeds(roster);
+        const { added, removed } = await fillFromStaffingNeeds(roster, 'keep-others');
         if (added > 0 || removed > 0) {
             await logAudit(managerId, 'update', 'roster', roster.roster_id,
                 { week_start: roster.week_start, unfilled_shifts_added: added, unfilled_shifts_removed: removed });
@@ -402,7 +414,7 @@ rostersRouter.get('/', async (req: Request, res: Response) => {
 
         // Only the request that actually created the roster fills it, and never for past weeks
         if (created.affectedRows === 1 && week >= currentMonday()) {
-            const { added } = await fillFromStaffingNeeds(roster);
+            const { added } = await fillFromStaffingNeeds(roster, 'replace');
             if (added > 0) {
                 await logAudit((res.locals.user as AuthUser).staff_id, 'create', 'roster', roster.roster_id,
                     { week_start: week, unfilled_shifts_from_staffing_needs: added });
@@ -453,7 +465,8 @@ rostersRouter.post('/:id/shifts', async (req: Request, res: Response) => {
 
 /**
  * POST /api/rosters/:id/fill
- * Adds unfilled shifts for staffing needs nobody covers and removes ones staff now cover.
+ * Rebuilds the Unfilled row from the current staffing needs: adds what nobody covers and
+ * removes unfilled shifts that staff now cover or that no need asks for any more.
  * Returns { added, removed, shifts } with the week's full shift list.
  */
 rostersRouter.post('/:id/fill', async (req: Request, res: Response) => {
@@ -465,7 +478,7 @@ rostersRouter.post('/:id/fill', async (req: Request, res: Response) => {
         const roster = await loadRoster(rosterId);
         if (!roster) return res.status(404).json({ error: 'Roster not found' });
 
-        const { added, removed } = await fillFromStaffingNeeds(roster);
+        const { added, removed } = await fillFromStaffingNeeds(roster, 'replace');
         if (added > 0 || removed > 0) {
             await logAudit(manager.staff_id, 'update', 'roster', rosterId,
                 { week_start: roster.week_start, unfilled_shifts_added: added, unfilled_shifts_removed: removed });
