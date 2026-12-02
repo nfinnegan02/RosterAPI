@@ -1,15 +1,59 @@
-name: Deploy API to EC2
+name: Test and deploy API
 
 on:
   push:
     branches: [main]
-  workflow_dispatch:        # adds a "Run workflow" button too
-
-concurrency: deploy          # never two deploys at once
+  pull_request:              # test pull requests too (they never deploy)
+  workflow_dispatch:         # adds a "Run workflow" button
 
 jobs:
-  deploy:
+  test:
     runs-on: ubuntu-latest
+
+    # A throwaway MySQL just for this run, same version as local Docker
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: roster_test
+          MYSQL_USER: roster_user
+          MYSQL_PASSWORD: test_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -uroot -proot --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+
+    env:
+      MYSQL_HOST: 127.0.0.1
+      MYSQL_PORT: 3306
+      MYSQL_USER: roster_user
+      MYSQL_PASSWORD: test_password
+      MYSQL_DATABASE: roster_test
+      # Fake values: the tests sign their own tokens and never call Cognito
+      COGNITO_USER_POOL_ID: eu-west-1_TestPool1
+      COGNITO_CLIENT_ID: test-client
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Tests
+        run: npm test
+
+  deploy:
+    needs: test               # only if every test passed
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency: deploy       # never two deploys at once
     steps:
       - name: Pull, install and restart on EC2
         uses: appleboy/ssh-action@v1
