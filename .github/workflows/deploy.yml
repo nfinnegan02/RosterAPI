@@ -1,0 +1,26 @@
+name: Deploy API to EC2
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:        # adds a "Run workflow" button too
+
+concurrency: deploy          # never two deploys at once
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pull, install and restart on EC2
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ec2-user
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            set -e
+            cd ~/RosterAPI
+            git pull --ff-only
+            npm ci --omit=dev
+            pm2 restart roster-api
+            pm2 save
