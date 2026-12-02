@@ -353,6 +353,21 @@ export async function fillFromStaffingNeeds(roster: Roster): Promise<{ added: nu
     return { added: toAdd.length, removed: toRemove.length };
 }
 
+/**
+ * After a manager changes a shift, keeps the Unfilled row in step with the staffing needs
+ * (this week or later only; past weeks are left as they were). Returns the week's shifts.
+ */
+async function refreshUnfilled(roster: Roster, managerId: number): Promise<Shift[]> {
+    if (roster.week_start >= currentMonday()) {
+        const { added, removed } = await fillFromStaffingNeeds(roster);
+        if (added > 0 || removed > 0) {
+            await logAudit(managerId, 'update', 'roster', roster.roster_id,
+                { week_start: roster.week_start, unfilled_shifts_added: added, unfilled_shifts_removed: removed });
+        }
+    }
+    return loadShifts(roster.roster_id);
+}
+
 async function loadShifts(rosterId: number): Promise<Shift[]> {
     const rows = await runQuery<RowDataPacket[]>(
         `SELECT ${SHIFT_COLUMNS} FROM shifts WHERE roster_id = ? ORDER BY start_at, role`,
@@ -401,7 +416,10 @@ rostersRouter.get('/', async (req: Request, res: Response) => {
     }
 });
 
-/** POST /api/rosters/:id/shifts  body: { role, staff_id (or null), start_at, end_at, notes? } */
+/**
+ * POST /api/rosters/:id/shifts  body: { role, staff_id (or null), start_at, end_at, notes? }
+ * Returns { shift, shifts }: the new shift, and the week's shifts with the Unfilled row brought up to date.
+ */
 rostersRouter.post('/:id/shifts', async (req: Request, res: Response) => {
     const manager = res.locals.user as AuthUser;
     const rosterId = idParam(req);
@@ -425,7 +443,8 @@ rostersRouter.post('/:id/shifts', async (req: Request, res: Response) => {
         await touchRoster(rosterId);
         await logAudit(manager.staff_id, 'create', 'shift', result.insertId, { roster_id: rosterId, ...input });
 
-        res.status(201).json(await loadShift(result.insertId));
+        const shift = await loadShift(result.insertId);
+        res.status(201).json({ shift, shifts: await refreshUnfilled(roster, manager.staff_id) });
     } catch (error) {
         console.error('Add shift failed:', error);
         res.status(500).json({ error: 'Server error' });
@@ -504,7 +523,10 @@ rostersRouter.put('/:id/publish', async (req: Request, res: Response) => {
 export const shiftsRouter = Router();
 shiftsRouter.use(requireAuth, requireManager);
 
-/** PUT /api/shifts/:id  body: same as creating a shift (replaces every field) */
+/**
+ * PUT /api/shifts/:id  body: same as creating a shift (replaces every field)
+ * Returns { shift, shifts } like creating one.
+ */
 shiftsRouter.put('/:id', async (req: Request, res: Response) => {
     const manager = res.locals.user as AuthUser;
     const shiftId = idParam(req);
@@ -529,14 +551,19 @@ shiftsRouter.put('/:id', async (req: Request, res: Response) => {
         await touchRoster(before.roster_id);
         await logAudit(manager.staff_id, 'update', 'shift', shiftId, { before, after: input });
 
-        res.json(await loadShift(shiftId));
+        const shift = await loadShift(shiftId);
+        res.json({ shift, shifts: await refreshUnfilled(roster, manager.staff_id) });
     } catch (error) {
         console.error('Update shift failed:', error);
         res.status(500).json({ error: 'Server error' });
     }
 });
 
-/** DELETE /api/shifts/:id */
+/**
+ * DELETE /api/shifts/:id
+ * Returns { shifts }. Deleting someone's shift can bring back an unfilled one for the need
+ * it was covering; deleting an unfilled shift doesn't refill it (the manager meant to remove it).
+ */
 shiftsRouter.delete('/:id', async (req: Request, res: Response) => {
     const manager = res.locals.user as AuthUser;
     const shiftId = idParam(req);
@@ -546,11 +573,17 @@ shiftsRouter.delete('/:id', async (req: Request, res: Response) => {
         const before = await loadShift(shiftId);
         if (!before) return res.status(404).json({ error: 'Shift not found' });
 
+        const roster = await loadRoster(before.roster_id);
+        if (!roster) return res.status(404).json({ error: 'Roster not found' });
+
         await runQuery<ResultSetHeader>('DELETE FROM shifts WHERE shift_id = ?', [shiftId]);
         await touchRoster(before.roster_id);
         await logAudit(manager.staff_id, 'delete', 'shift', shiftId, { before });
 
-        res.status(204).end();
+        const shifts = before.staff_id === null
+            ? await loadShifts(roster.roster_id)
+            : await refreshUnfilled(roster, manager.staff_id);
+        res.json({ shifts });
     } catch (error) {
         console.error('Delete shift failed:', error);
         res.status(500).json({ error: 'Server error' });
